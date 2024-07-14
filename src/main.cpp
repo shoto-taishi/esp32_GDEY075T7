@@ -5,6 +5,9 @@
 #include <SPIFFS.h>
 #include <WiFiManager.h>
 
+#include <WiFiUdp.h>
+#include <ArduinoOTA.h>
+
 #define BUTTON_1 34
 #define BUTTON_2 35
 #define BUTTON_3 32
@@ -18,13 +21,12 @@ RTC_DATA_ATTR unsigned int current_image_number;
 
 WiFiManager wifiManager;
 
-// image bitmap
-char bitmap1[48000];
-char bitmap2[48000];
+// buffer for image bitmap
+char bitmap[48000];
 
 void GetFileNames()
 {
-    File root = SPIFFS.open("/");
+    File root = SPIFFS.open("/images");
     File file = root.openNextFile();
 
     while (file && image_count < kMaxNumberOfImages)
@@ -34,12 +36,13 @@ void GetFileNames()
             image_file_names[image_count] = String(file.name());
             image_count++;
         }
-        file = root.openNextFile();
+
         Serial.println(String(file.name()));
+        file = root.openNextFile();
     }
 }
 
-void ReadImage(const String &filename)
+void LoadImageBitmapBuffer(const String &filename, int bitmap_number)
 {
     String filePath = "/images/" + filename;
 
@@ -50,67 +53,35 @@ void ReadImage(const String &filename)
         return;
     }
 
-    int i = 0;
-    while (file.available())
+    if (bitmap_number == 0)
     {
-        if (i < 48000)
-            bitmap1[i] = file.read();
-        else if (i - 48000 < 48000)
-            bitmap2[i - 48000] = file.read();
-        else
-            break; // Prevent writing beyond the allocated array sizes
-        i++;
+        file.readBytes(bitmap, 48000);
     }
+    else if (bitmap_number == 1)
+    {
+        file.readBytes(bitmap, 48000);
+        file.readBytes(bitmap, 48000);
+    }
+
     file.close();
 }
-
-// void ReadBitmap(const String &filename, int bitmap_number)
-// {
-//     String filePath = "/images/" + filename;
-
-//     File file = SPIFFS.open(filePath, FILE_READ);
-//     if (!file)
-//     {
-//         Serial.println("Failed to open file for reading");
-//         return;
-//     }
-
-//     int i = 0;
-//     while (file.available())
-//     {
-//         if (bitmap_number == 0)
-//         {
-//             if (i < 48000)
-//                 bitmap[i] = file.read();
-//             else
-//                 break;
-//         }
-//         else if (bitmap_number == 1)
-//         {
-//             if (i - 48000 < 48000)
-//                 bitmap[i - 48000] = file.read();
-//             else
-//                 break;
-//         }
-//         i++;
-//     }
-//     file.close();
-// }
 
 void DisplayImage()
 {
     EPD_Init_4G();
 
+    LoadImageBitmapBuffer(image_file_names[current_image_number], 0);
     EPD_W21_WriteCMD(0x10);
     for (int i = 0; i < EPD_ARRAY; i++)
     {
-        EPD_W21_WriteDATA(bitmap1[i]);
+        EPD_W21_WriteDATA(bitmap[i]);
     }
 
+    LoadImageBitmapBuffer(image_file_names[current_image_number], 1);
     EPD_W21_WriteCMD(0x13);
     for (int i = 0; i < EPD_ARRAY; i++)
     {
-        EPD_W21_WriteDATA(bitmap2[i]);
+        EPD_W21_WriteDATA(bitmap[i]);
     }
 
     EPD_Update();
@@ -148,8 +119,37 @@ void DeepSleep()
 
 void SetupOTA()
 {
-    // first parameter is name of access point, second is the password
-    wifiManager.autoConnect("AP-NAME", "AP-PASSWORD");
+    wifiManager.setConfigPortalTimeout(30);
+    wifiManager.setConfigPortalTimeoutCallback(DeepSleep);
+    wifiManager.autoConnect("ESP32_EPAPER", "password");
+
+    wifiManager.setConnectTimeout(30);
+
+    ArduinoOTA
+        .onStart([]()
+                 {
+      String type;
+      if (ArduinoOTA.getCommand() == U_FLASH)
+        type = "sketch";
+      else // U_SPIFFS
+        type = "filesystem";
+
+      // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
+      Serial.println("Start updating " + type); })
+        .onEnd([]()
+               { Serial.println("\nEnd"); })
+        .onProgress([](unsigned int progress, unsigned int total)
+                    { Serial.printf("Progress: %u%%\r", (progress / (total / 100))); })
+        .onError([](ota_error_t error)
+                 {
+      Serial.printf("Error[%u]: ", error);
+      if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
+      else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
+      else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
+      else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
+      else if (error == OTA_END_ERROR) Serial.println("End Failed"); });
+
+    ArduinoOTA.begin();
 }
 
 void setup()
@@ -160,8 +160,23 @@ void setup()
 
     if (digitalRead(BUTTON_2) == 0)
     {
-        Serial.print("BUTTON2 PRESSED");
-        delay(2000);
+
+        Serial.print("OTA Mode");
+
+        SetupOTA();
+
+        unsigned long ota_start_time = millis();
+        unsigned long last_print_time = 0;
+        while (millis() - ota_start_time < 30000)
+        {
+            ArduinoOTA.handle();
+            if (millis() - last_print_time > 1000)
+            {
+                Serial.println((millis() - ota_start_time) / 1000);
+                last_print_time = millis();
+            }
+        }
+
         DeepSleep();
     }
 
@@ -189,7 +204,6 @@ void setup()
     }
     current_image_number = current_image_number % image_count;
 
-    ReadImage(image_file_names[current_image_number]);
     DisplayImage();
 
     DeepSleep();
