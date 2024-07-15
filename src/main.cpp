@@ -66,6 +66,125 @@ void LoadImageBitmapBuffer(const String &filename, int bitmap_number)
     file.close();
 }
 
+char font_bitmap_0[4800];
+char font_bitmap_1[4800];
+
+void LoadFonts()
+{
+    String filePath = "/fonts.bin";
+
+    File file = SPIFFS.open(filePath, FILE_READ);
+    if (!file)
+    {
+        Serial.println("Failed to open file for reading");
+        return;
+    }
+
+    file.readBytes(bitmap, 48000);
+    for (int i = 0; i < 4800; i++)
+    {
+        font_bitmap_0[4800 - 1 - i] = bitmap[48000 - 1 - i];
+    }
+    file.readBytes(bitmap, 48000);
+    for (int i = 0; i < 4800; i++)
+    {
+        font_bitmap_1[4800 - 1 - i] = bitmap[48000 - 1 - i];
+    }
+    file.close();
+}
+
+int cursor_x = 1;
+int cursor_y = 1;
+
+void SetCursor(int x, int y)
+{
+    cursor_x = x;
+    cursor_y = y;
+}
+
+// void WriteCharacterToBitmap(int bitmap_index, char character, int pos_x, int pos_y)
+// {
+//     WriteCharacterToBitmap(bitmap_index, int(character), pos_x, pos_y);
+// }
+
+void WriteCharacterToBitmap(int bitmap_index, int ascii)
+{
+    int pos_x, pos_y;
+    pos_x = 50 - cursor_x;
+    pos_y = 20 - cursor_y;
+
+    ascii = abs(ascii - 32 - 95);
+    int font_index_x, font_index_y;
+    font_index_x = ascii % 48 + 2;
+    font_index_y = int(ascii / 48);
+
+    for (int i = 0; i < 24; i++)
+    {
+        for (int j = 0; j < 2; j++)
+        {
+            if (bitmap_index == 0)
+                bitmap[24 * 100 * pos_y + i * 100 + 2 * pos_x + j] = font_bitmap_0[24 * 100 * font_index_y + i * 100 + 2 * font_index_x + j];
+            else if (bitmap_index == 1)
+                bitmap[24 * 100 * pos_y + i * 100 + 2 * pos_x + j] = font_bitmap_1[24 * 100 * font_index_y + i * 100 + 2 * font_index_x + j];
+        }
+    }
+}
+
+void WriteCharactersToBitmap(int bitmap_index, char characters[], int number_of_characters)
+{
+    for (int i = 0; i < number_of_characters; i++)
+    {
+        if (characters[i] == 10)
+            SetCursor(1, cursor_y + 1);
+        else
+        {
+            WriteCharacterToBitmap(bitmap_index, characters[i]);
+            if ((cursor_x == 50))
+                SetCursor(1, cursor_y + 1);
+            else
+                SetCursor(cursor_x + 1, cursor_y);
+        }
+    }
+}
+
+void PrintText(char text[], int pos_x, int pos_y)
+{
+
+    EPD_Init_4G();
+
+    for (int i = 0; i < sizeof(bitmap); i++)
+    {
+        bitmap[i] = 0xFF;
+    }
+
+    SetCursor(pos_x, pos_y);
+    WriteCharactersToBitmap(0, text, strlen(text));
+
+    EPD_W21_WriteCMD(0x10);
+    for (int i = 0; i < EPD_ARRAY; i++)
+    {
+        EPD_W21_WriteDATA(bitmap[i]);
+    }
+
+    for (int i = 0; i < sizeof(bitmap); i++)
+    {
+        bitmap[i] = 0xFF;
+    }
+
+    SetCursor(pos_x, pos_y);
+    WriteCharactersToBitmap(1, text, strlen(text));
+
+    EPD_W21_WriteCMD(0x13);
+    for (int i = 0; i < EPD_ARRAY; i++)
+    {
+        EPD_W21_WriteDATA(bitmap[i]);
+    }
+
+    EPD_Update();
+
+    EPD_DeepSleep(); // Enter the sleep mode and please do not delete it, otherwise it will reduce the lifespan of the screen.
+}
+
 void DisplayImage()
 {
     EPD_Init_4G();
@@ -158,12 +277,30 @@ void setup()
     SetupButtons();
     SetupSPI();
 
+    // Initialize SPIFFS
+    if (!SPIFFS.begin(true))
+    {
+        Serial.println("An Error has occurred while mounting SPIFFS");
+        return;
+    }
+
     if (digitalRead(BUTTON_2) == 0)
     {
 
         Serial.print("OTA Mode");
 
+        LoadFonts();
+        PrintText("OTA Mode", 1, 1);
+
         SetupOTA();
+
+        String str = "OTA Mode\n" + wifiManager.getWiFiSSID() + "\n" + WiFi.localIP().toString();
+        int strLength = str.length();
+        char charArray[strLength + 1]; // +1 for the null terminator
+
+        str.toCharArray(charArray, strLength + 1);
+
+        PrintText(charArray, 1, 1);
 
         unsigned long ota_start_time = millis();
         unsigned long last_print_time = 0;
@@ -180,12 +317,6 @@ void setup()
         DeepSleep();
     }
 
-    // Initialize SPIFFS
-    if (!SPIFFS.begin(true))
-    {
-        Serial.println("An Error has occurred while mounting SPIFFS");
-        return;
-    }
     GetFileNames();
 
     switch (esp_sleep_get_wakeup_cause())
@@ -205,6 +336,12 @@ void setup()
     current_image_number = current_image_number % image_count;
 
     DisplayImage();
+
+    LoadFonts();
+    String test = "ABCDEFGHIJKLMNOPQRSTUVWXYZ.ABCDEFGHIJKLMNOPQRSTUVWXYZ.ABCDEFGHIJKLMNOPQRSTUVWXYZ.ABCDEFGHIJKLMNOPQRSTUVWXYZ.\n1234567890\n1234567890";
+    char test_c[test.length() + 1]; // +1 for the null terminator
+    test.toCharArray(test_c, test.length() + 1);
+    PrintText(test_c, 1, 1);
 
     DeepSleep();
 }
