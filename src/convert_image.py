@@ -1,7 +1,7 @@
 from PIL import Image, ImageTk
 import numpy as np
 import tkinter as tk
-from tkinter import filedialog, messagebox, Label, Scale, Button
+from tkinter import filedialog, messagebox, Label, Scale, Button, Entry
 
 def resize_and_pad(image, target_width, target_height):
     """
@@ -37,6 +37,7 @@ def convert_to_grayscale_bitmaps(image, thresholds, target_width=800, target_hei
     """
     Converts the image to two bitmaps representing 4-level grayscale.
     """
+    image = image.rotate(180)
     # Convert to grayscale
     image = image.convert('L')
 
@@ -74,24 +75,12 @@ def convert_to_grayscale_bitmaps(image, thresholds, target_width=800, target_hei
 
     return bitmap1, bitmap2
 
-def save_bitmaps_to_file(bitmap1, bitmap2, file_path, variable_name1="bitmap1", variable_name2="bitmap2"):
-    """
-    Saves the bitmaps to a text file in the specified format.
-    """
-    with open(file_path, 'w') as file:
-        file.write(f"const unsigned char {variable_name1}[{len(bitmap1)}] = {{\n")
-        for i in range(0, len(bitmap1), 16):
-            line_data = bitmap1[i:i + 16]
-            hex_values = ','.join(f"0X{byte:02X}" for byte in line_data)
-            file.write(f"  {hex_values},\n")
-        file.write("};\n\n")
-
-        file.write(f"const unsigned char {variable_name2}[{len(bitmap2)}] = {{\n")
-        for i in range(0, len(bitmap2), 16):
-            line_data = bitmap2[i:i + 16]
-            hex_values = ','.join(f"0X{byte:02X}" for byte in line_data)
-            file.write(f"  {hex_values},\n")
-        file.write("};\n")
+def save_bitmaps_to_file(bitmap1, bitmap2, file_path):
+    with open(file_path, 'wb') as file:
+        for byte in bitmap1:
+            file.write(byte.to_bytes(1, 'big'))
+        for byte in bitmap2:
+            file.write(byte.to_bytes(1, 'big'))
 
 def process_image(input_image_path, thresholds, rotate_angle=0):
     # Load the image
@@ -103,9 +92,6 @@ def process_image(input_image_path, thresholds, rotate_angle=0):
 
     w = image.width
     h = image.height
-    
-    # image = image.resize((100,60), resample=Image.Resampling.BILINEAR)
-    # image = image.resize((w,h), resample=Image.Resampling.NEAREST)
 
     # Resize and pad the image to the required dimensions
     processed_image = resize_and_pad(image, 800, 480)
@@ -178,7 +164,13 @@ def convert_and_save():
 
     thresholds = [slider1.get(), slider2.get(), slider3.get()]
     bitmap1, bitmap2 = process_image(input_image_path, thresholds, rotate_angle)
-    output_file_path = "image.h"  # Specify your desired output file path
+    
+    output_file_name = output_file_entry.get()
+    if not output_file_name:
+        messagebox.showerror("Error", "Please enter an output file name.")
+        return
+
+    output_file_path = f"../data/{output_file_name}.bin"
     save_bitmaps_to_file(bitmap1, bitmap2, output_file_path)
     messagebox.showinfo("Success", f"Image processed and saved to {output_file_path}.")
 
@@ -220,6 +212,10 @@ slider3.bind("<Motion>", update_preview_image)
 # Create and place the rotate button
 rotate_button = Button(root, text="Rotate", command=rotate_image)
 rotate_button.grid(row=3, column=1, padx=10, pady=10)
+
+# Output file name entry
+output_file_entry = Entry(root, width=50)
+output_file_entry.grid(row=4, column=0, padx=10, pady=10)
 
 # Create and place the convert button
 convert_button = Button(root, text="Convert and Save", command=convert_and_save)
