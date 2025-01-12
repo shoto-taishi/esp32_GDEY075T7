@@ -549,7 +549,7 @@ void EPD_SetRAMValue_BaseMap(const unsigned char *datas)
   EPD_Update();
 }
 // Partial refresh display
-void EPD_Dis_Part(unsigned int x_start, unsigned int y_start, const unsigned char *datas, unsigned int PART_COLUMN, unsigned int PART_LINE)
+void  EPD_Dis_Part(unsigned int x_start, unsigned int y_start, const unsigned char *datas1, const unsigned char *datas2, unsigned int PART_COLUMN, unsigned int PART_LINE)
 {
   unsigned int i;
   unsigned int x_end, y_end;
@@ -574,12 +574,18 @@ void EPD_Dis_Part(unsigned int x_start, unsigned int y_start, const unsigned cha
 
   EPD_W21_WriteDATA(y_end / 256);
   EPD_W21_WriteDATA(y_end % 256 - 1); // y-end
-  EPD_W21_WriteDATA(0x01);
+  EPD_W21_WriteDATA(0x0);
+
+  EPD_W21_WriteCMD(0x10); // writes New data to SRAM.
+  for (i = 0; i < PART_COLUMN * PART_LINE / 8; i++)
+  {
+    EPD_W21_WriteDATA(datas1[i]);
+  }
 
   EPD_W21_WriteCMD(0x13); // writes New data to SRAM.
   for (i = 0; i < PART_COLUMN * PART_LINE / 8; i++)
   {
-    EPD_W21_WriteDATA(datas[i]);
+    EPD_W21_WriteDATA(datas2[i]);
   }
   EPD_Update();
 }

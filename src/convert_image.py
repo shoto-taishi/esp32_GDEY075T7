@@ -110,8 +110,8 @@ def update_preview(image, thresholds):
     # Create a preview image
     preview_image = np.zeros_like(image_np)
     preview_image[levels == 0] = 0   # Black
-    preview_image[levels == 1] = 85  # Dark grey
-    preview_image[levels == 2] = 170 # Light grey
+    preview_image[levels == 1] = 80  # Dark grey
+    preview_image[levels == 2] = 220 # Light grey
     preview_image[levels == 3] = 255 # White
 
     preview_image = Image.fromarray(preview_image)
@@ -126,6 +126,17 @@ def select_image():
         input_path_entry.delete(0, tk.END)
         input_path_entry.insert(0, file_path)
         load_image(file_path)
+
+def select_folder():
+    file_path = filedialog.askdirectory(
+        title="Select a folder"
+    )
+    
+    if file_path:
+        input_path_entry.delete(0, tk.END)
+        input_path_entry.insert(0, file_path)
+        load_image(file_path)
+    return file_path
 
 def load_image(file_path):
     global original_image, rotate_angle
@@ -201,7 +212,7 @@ slider1.bind("<Motion>", update_preview_image)
 
 slider2 = Scale(root, from_=0, to=255, orient=tk.HORIZONTAL, label="Threshold 2")
 slider2.grid(row=2, column=1, padx=10, pady=5)
-slider2.set(120)
+slider2.set(90)
 slider2.bind("<Motion>", update_preview_image)
 
 slider3 = Scale(root, from_=0, to=255, orient=tk.HORIZONTAL, label="Threshold 3")
