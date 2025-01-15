@@ -1,22 +1,33 @@
 import os
-from PIL import Image
+from PIL import Image, ImageOps
 import numpy as np
 
 def resize_and_pad(image, target_width, target_height):
+    # Ensure the image is correctly oriented
+    image = ImageOps.exif_transpose(image)
+    
     original_width, original_height = image.size
     aspect_ratio = original_width / original_height
+
+    # Determine new dimensions based on aspect ratio
     if aspect_ratio > (target_width / target_height):
         new_width = target_width
         new_height = int(target_width / aspect_ratio)
     else:
         new_height = target_height
         new_width = int(target_height * aspect_ratio)
+    
+    # Resize the image
     resized_image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+    
+    # Create a new image with padding
     new_image = Image.new("L", (target_width, target_height), 0)
     x_offset = (target_width - new_width) // 2
     y_offset = (target_height - new_height) // 2
     new_image.paste(resized_image, (x_offset, y_offset))
+    
     return new_image
+
 
 def calculate_thresholds(image_np):
     thresholds = [
@@ -71,12 +82,12 @@ def process_image(input_image_path, thresholds):
     return bitmap1, bitmap2
 
 # Additional code to process all JPEG images in the input folder
-input_folder = "/home/ubuntu/epaper_photos/demo_rickroll"
-output_folder = "/media/ubuntu/2929-CFFE"
+input_folder = "D:\\20250114 Photos For Epaper"
+output_folder = "D:\\20250114 Photos For Epaper\\bin"
 if not os.path.exists(output_folder):
     os.makedirs(output_folder)
 
-image_files = [f for f in os.listdir(input_folder) if f.lower().endswith(".jpg")]
+image_files = [f for f in os.listdir(input_folder) if (f.lower().endswith(".jpg") or f.lower().endswith(".jpeg"))]
 
 for idx, image_file in enumerate(image_files):
     input_image_path = os.path.join(input_folder, image_file)
@@ -84,6 +95,6 @@ for idx, image_file in enumerate(image_files):
     image_np = np.array(image)
     thresholds = calculate_thresholds(image_np)
     bitmap1, bitmap2 = process_image(input_image_path, thresholds)
-    output_file_path = os.path.join(output_folder, f"image{idx + 1}.bin")
+    output_file_path = os.path.join(output_folder, f"image{idx + 1:03}.bin")
     save_bitmaps_to_file(bitmap1, bitmap2, output_file_path)
     print(f"Processed and saved {input_image_path} to {output_file_path}")

@@ -17,7 +17,7 @@
 
 // Create AsyncWebServer object on port 80
 AsyncWebServer server(80);
-const int kMaxNumberOfImages = 100;
+const int kMaxNumberOfImages = 200;
 
 String image_file_names[kMaxNumberOfImages];
 int image_count = 0;
@@ -49,21 +49,37 @@ void GetFileNames()
     }
 }
 
-void GetFileNamesSD()
-{
+void SortFileNames(String* file_names, int count) {
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (file_names[i] > file_names[j]) {
+                String temp = file_names[i];
+                file_names[i] = file_names[j];
+                file_names[j] = temp;
+            }
+        }
+    }
+}
+
+void GetFileNamesSD() {
     File root = SD.open("/");
     File file = root.openNextFile();
 
-    while (file && image_count < kMaxNumberOfImages)
-    {
-        if (!file.isDirectory())
-        {
+    while (file && image_count < kMaxNumberOfImages) {
+        if (!file.isDirectory()) {
             image_file_names[image_count] = String(file.name());
             image_count++;
         }
 
-        Serial.println(String(file.name()));
         file = root.openNextFile();
+    }
+
+    // Sort the filenames alphabetically
+    SortFileNames(image_file_names, image_count);
+
+    // Print the sorted filenames
+    for (int i = 0; i < image_count; i++) {
+        Serial.println(image_file_names[i]);
     }
 }
 
