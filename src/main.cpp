@@ -10,6 +10,8 @@
 #include <ArduinoOTA.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
+#include <esp_system.h>
+#include <ff.h>
 
 #define BUTTON_1 34
 #define BUTTON_2 33
@@ -26,10 +28,37 @@ RTC_DATA_ATTR unsigned int current_image_number;
 
 WiFiManager wifiManager;
 
-static bool stay_awake;
-
 // buffer for image bitmap
 char bitmap[48000];
+
+// An image file is two 48000 byte bit planes
+const size_t kImageBytes = 2 * sizeof(bitmap);
+
+// How long web mode waits for someone to open the page, and how long it stays up after the last request
+const unsigned long kWebWaitMs = 2 * 60 * 1000;
+const unsigned long kWebIdleMs = 10 * 60 * 1000;
+const int kPortalTimeoutSeconds = 5 * 60;
+
+const char *kApName = "ESP32_EPAPER";
+const char *kApPassword = "password";
+const char *kHostname = "epaper"; // http://epaper.local
+const char *kUploadTempFile = "/upload.part";
+
+// src/web/index.html, embedded by board_build.embed_txtfiles
+extern const char kIndexHtml[] asm("_binary_src_web_index_html_start");
+
+// Shared between the web server task and the main task
+static volatile bool web_used;            // someone has opened the page
+static volatile bool web_done;            // someone pressed "Finish"
+static volatile unsigned long web_last_request;
+static volatile bool display_busy;        // set by the web task, cleared by the main task once drawn
+static char display_name[256];            // only written by the web task while display_busy is false
+static AsyncWebServerRequest *upload_request; // the upload in progress, if any
+
+// Carries the current image across the restart that ends web mode
+const uint32_t kResumeMagic = 0xE9A9E201;
+RTC_NOINIT_ATTR uint32_t resume_magic;
+RTC_NOINIT_ATTR unsigned int resume_image_number;
 
 void GetFileNames()
 {
@@ -61,18 +90,34 @@ void SortFileNames(String* file_names, int count) {
     }
 }
 
-void GetFileNamesSD() {
-    File root = SD.open("/");
-    File file = root.openNextFile();
+// Calls visit(name) for every image on the SD card. Reads the directory in one pass:
+// File::openNextFile() searches it again for every entry, which takes many seconds with 200 images.
+template <typename Visitor>
+void ForEachImageSD(Visitor visit)
+{
+    if (SD.cardType() == CARD_NONE)
+        return;
 
-    while (file && image_count < kMaxNumberOfImages) {
-        if (!file.isDirectory()) {
-            image_file_names[image_count] = String(file.name());
-            image_count++;
-        }
-
-        file = root.openNextFile();
+    FF_DIR dir;
+    FILINFO info;
+    if (f_opendir(&dir, "0:/") != FR_OK)
+        return;
+    while (f_readdir(&dir, &info) == FR_OK && info.fname[0])
+    {
+        size_t length = strlen(info.fname);
+        if (!(info.fattrib & AM_DIR) && info.fsize == kImageBytes && length > 4 && strcasecmp(info.fname + length - 4, ".bin") == 0)
+            visit(info.fname);
     }
+    f_closedir(&dir);
+}
+
+void GetFileNamesSD()
+{
+    image_count = 0;
+    ForEachImageSD([](const char *name)
+                   {
+        if (image_count < kMaxNumberOfImages)
+            image_file_names[image_count++] = name; });
 
     // Sort the filenames alphabetically
     SortFileNames(image_file_names, image_count);
@@ -294,8 +339,20 @@ void PrintText(char text[], int pos_x, int pos_y)
     EPD_DeepSleep(); // Enter the sleep mode and please do not delete it, otherwise it will reduce the lifespan of the screen.
 }
 
+void ShowText(const String &text)
+{
+    Serial.println(text);
+    PrintText(const_cast<char *>(text.c_str()), 1, 1);
+}
+
 void DisplayImage()
 {
+    if (image_count == 0)
+    {
+        ShowText("No photos yet.\n\nPress reset, then add some from your phone\nor computer.");
+        return;
+    }
+
     EPD_Init_4G();
 
     LoadImageBitmapBufferSD(image_file_names[current_image_number], 0);
@@ -348,6 +405,15 @@ void DisplayImageWithText(char text[], int pos_x, int pos_y)
     EPD_DeepSleep();
 }
 
+// Moves through the images, wrapping at both ends
+void StepImage(int step)
+{
+    if (image_count == 0)
+        current_image_number = 0;
+    else
+        current_image_number = (current_image_number % image_count + image_count + step) % image_count;
+}
+
 void SetupSPI()
 {
     pinMode(A14, INPUT);  // BUSY
@@ -377,14 +443,35 @@ void DeepSleep()
     esp_deep_sleep_start();
 }
 
+void ShowPortalInstructions(WiFiManager *)
+{
+    ShowText(String("WiFi setup\n\n") +
+             "1. On your phone, join this WiFi network:\n" +
+             "     Name:     " + kApName + "\n" +
+             "     Password: " + kApPassword + "\n\n" +
+             "2. A setup page opens. If it does not, go to\n" +
+             "     http://" + WiFi.softAPIP().toString() + "\n\n" +
+             "3. Choose your home WiFi and enter its password.\n");
+}
+
+// Joins the saved network, or starts an access point where the user can pick one
+bool ConnectWifi()
+{
+    wifiManager.setConnectTimeout(30);
+    wifiManager.setConfigPortalTimeout(kPortalTimeoutSeconds);
+    wifiManager.setAPCallback(ShowPortalInstructions);
+
+    WiFi.mode(WIFI_STA); // the saved network can only be read once WiFi is up
+    if (!wifiManager.getWiFiIsSaved())
+        return wifiManager.startConfigPortal(kApName, kApPassword);
+
+    ShowText("Connecting to " + wifiManager.getWiFiSSID() + "...");
+    return wifiManager.autoConnect(kApName, kApPassword);
+}
+
 void SetupOTA()
 {
-    wifiManager.setConfigPortalTimeout(30);
-    wifiManager.setConfigPortalTimeoutCallback(DeepSleep);
-    wifiManager.autoConnect("ESP32_EPAPER", "password");
-
-    wifiManager.setConnectTimeout(30);
-
+    ArduinoOTA.setHostname(kHostname);
     ArduinoOTA
         .onStart([]()
                  {
@@ -394,7 +481,8 @@ void SetupOTA()
       else // U_SPIFFS
         type = "filesystem";
 
-      // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
+      if (ArduinoOTA.getCommand() != U_FLASH)
+        SPIFFS.end();
       Serial.println("Start updating " + type); })
         .onEnd([]()
                { Serial.println("\nEnd"); })
@@ -423,6 +511,7 @@ String ConvBinUnits(int bytes, int resolution);
 String EncryptionType(wifi_auth_mode_t encryptionType);
 String HTML_Header();
 String HTML_Footer();
+void TouchWebSession();
 void Directory();
 String ConvBinUnits(int bytes, int resolution);
 String EncryptionType(wifi_auth_mode_t encryptionType);
@@ -484,7 +573,7 @@ void Directory()
     {
         root.rewindDirectory();
         File file = root.openNextFile();
-        while (file)
+        while (file && numfiles < 200)
         { // Now get all the filenames, file types and sizes
             Filenames[numfiles].filename = (String(file.name()).startsWith("/") ? String(file.name()).substring(1) : file.name());
             Filenames[numfiles].ftype = (file.isDirectory() ? "Dir" : "File");
@@ -820,20 +909,15 @@ int GetFileSize(String filename)
     return filesize;
 }
 // #############################################################################################
-void Home()
+void TouchWebSession()
 {
-    stay_awake = true;
-    webpage = HTML_Header();
-    webpage += "<h1>Home Page</h1>";
-    webpage += "<h2>ESP Asychronous WebServer Example</h2>";
-    webpage += "<img src = 'icon' alt='icon'>";
-    webpage += "<h3>File Management - Directory, Upload, Download, Stream and Delete File Examples</h3>";
-    webpage += HTML_Footer();
+    web_last_request = millis();
+    web_used = true; // second, so the main task never sees it with a stale time
 }
 // #############################################################################################
 void LogOut()
 {
-    stay_awake = false;
+    web_done = true;
     webpage = HTML_Header();
     webpage += "<h1>Log Out</h1>";
     webpage += "<h4>You have now been logged out...</h4>";
@@ -942,6 +1026,7 @@ String EncryptionType(wifi_auth_mode_t encryptionType)
 // #############################################################################################
 String HTML_Header()
 {
+    TouchWebSession();
     String page;
     page = "<!DOCTYPE html>";
     page += "<html lang = 'en'>";
@@ -995,15 +1080,213 @@ String HTML_Footer()
     return page;
 }
 
+// ##################### PHOTO PAGE API ############################
+// Returns the ?name= parameter, or "" if it is not a plain image file name
+String ImageNameParam(AsyncWebServerRequest *request)
+{
+    if (!request->hasParam("name"))
+        return "";
+    String name = request->getParam("name")->value();
+    String lower = name;
+    lower.toLowerCase();
+    if (name.length() <= 4 || name.length() >= sizeof(display_name) || !lower.endsWith(".bin") ||
+        name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf(':') >= 0)
+        return "";
+    return name;
+}
+
+void SendOk(AsyncWebServerRequest *request)
+{
+    request->send(200, "application/json", "{\"ok\":true}");
+}
+
+String DisplayStatusJson()
+{
+    // display_busy is only set by this task, so display_name cannot change under us
+    return String("\"busy\":") + (display_busy ? "true" : "false") + ",\"current\":\"" + (display_busy ? "" : display_name) + "\"";
+}
+
+void HandleImageList(AsyncWebServerRequest *request)
+{
+    TouchWebSession();
+    if (SD.cardType() == CARD_NONE)
+    {
+        request->send(503, "text/plain", "No SD card found. Insert one and press reset on the display.");
+        return;
+    }
+    String json = "{\"max\":" + String(kMaxNumberOfImages) + "," + DisplayStatusJson() + ",\"images\":[";
+    bool first = true;
+    ForEachImageSD([&](const char *name)
+                   {
+        if (!first)
+            json += ',';
+        first = false;
+        json += '"';
+        json += name; // FAT names cannot contain quotes, backslashes or control characters
+        json += '"'; });
+    json += "]}";
+    request->send(200, "application/json", json);
+}
+
+// Returns why an upload cannot be accepted, or nullptr if it can
+const char *UploadProblem(AsyncWebServerRequest *request, size_t total)
+{
+    String name = ImageNameParam(request);
+    if (name == "" || total != kImageBytes)
+        return "Not a converted image.";
+    if (SD.cardType() == CARD_NONE)
+        return "No SD card found. Insert one and press reset on the display.";
+    if (upload_request)
+        return "Another upload is in progress. Try again in a moment.";
+    if (SD.exists("/" + name))
+        return "A photo with this name already exists.";
+    int count = 0;
+    ForEachImageSD([&](const char *)
+                   { count++; });
+    if (count >= kMaxNumberOfImages)
+        return "The slideshow is full. Delete some photos first.";
+    return nullptr;
+}
+
+void SetUploadError(AsyncWebServerRequest *request, const char *message)
+{
+    if (!request->_tempObject)
+        request->_tempObject = strdup(message); // freed with the request
+}
+
+// Drops a half-written upload. Does nothing once the upload has finished.
+void AbandonUpload(AsyncWebServerRequest *request)
+{
+    if (upload_request != request)
+        return;
+    request->_tempFile.close();
+    SD.remove(kUploadTempFile);
+    upload_request = nullptr;
+}
+
+void HandleUploadBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
+{
+    if (index == 0)
+    {
+        TouchWebSession();
+        const char *problem = UploadProblem(request, total);
+        if (problem)
+        {
+            SetUploadError(request, problem);
+            return;
+        }
+        // Written under another name so that a broken upload never joins the slideshow
+        request->_tempFile = SD.open(kUploadTempFile, FILE_WRITE);
+        upload_request = request;
+        request->onDisconnect([request]()
+                              { AbandonUpload(request); });
+    }
+    if (upload_request == request && (!request->_tempFile || request->_tempFile.write(data, len) != len))
+    {
+        SetUploadError(request, "Could not write to the SD card. It may be full.");
+        AbandonUpload(request);
+    }
+}
+
+void HandleUploadEnd(AsyncWebServerRequest *request)
+{
+    if (upload_request == request)
+    {
+        request->_tempFile.close();
+        // The size check catches data that was buffered but failed to reach the card
+        File written = SD.open(kUploadTempFile, FILE_READ);
+        bool ok = written && written.size() == kImageBytes;
+        written.close();
+        if (ok && SD.rename(kUploadTempFile, "/" + ImageNameParam(request)))
+        {
+            upload_request = nullptr;
+            SendOk(request);
+            return;
+        }
+        SetUploadError(request, "Could not write to the SD card. It may be full.");
+        AbandonUpload(request);
+    }
+    request->send(400, "text/plain", request->_tempObject ? (const char *)request->_tempObject : "Not a converted image.");
+}
+
+void HandleImageGet(AsyncWebServerRequest *request)
+{
+    TouchWebSession();
+    String name = ImageNameParam(request);
+    if (name == "" || !SD.exists("/" + name))
+        request->send(404, "text/plain", "That photo is no longer on the SD card.");
+    else
+        request->send(SD, "/" + name, "application/octet-stream");
+}
+
+void HandleImageShow(AsyncWebServerRequest *request)
+{
+    TouchWebSession();
+    String name = ImageNameParam(request);
+    if (display_busy)
+        request->send(409, "text/plain", "The display is still updating. Try again in a moment.");
+    else if (name == "" || !SD.exists("/" + name))
+        request->send(404, "text/plain", "That photo is no longer on the SD card.");
+    else
+    {
+        strlcpy(display_name, name.c_str(), sizeof(display_name));
+        display_busy = true; // the main task draws it: a refresh takes seconds and must not block this one
+        SendOk(request);
+    }
+}
+
+void HandleImageDelete(AsyncWebServerRequest *request)
+{
+    TouchWebSession();
+    String name = ImageNameParam(request);
+    if (display_busy) // the main task may be reading this file
+        request->send(409, "text/plain", "The display is still updating. Try again in a moment.");
+    else if (name == "" || !SD.remove("/" + name))
+        request->send(404, "text/plain", "That photo could not be deleted.");
+    else
+        SendOk(request);
+}
+
+void SendDecoderFile(AsyncWebServerRequest *request, const char *path, const char *type)
+{
+    TouchWebSession();
+    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, path, type); // finds path + ".gz"
+    if (!response)
+    {
+        request->send(404, "text/plain", "Not installed. Run: pio run -t uploadfs");
+        return;
+    }
+    response->addHeader("Cache-Control", "max-age=604800");
+    request->send(response);
+}
+
 void SetupFileServer()
 {
 
     // ##################### HOMEPAGE HANDLER ###########################
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
               {
-    Serial.println("Home Page...");
-    Home(); // Build webpage ready for display
-    request->send(200, "text/html", webpage); });
+    TouchWebSession();
+    request->send_P(200, "text/html", kIndexHtml); });
+
+    // ##################### PHOTO PAGE API ############################
+    server.on("/api/images", HTTP_GET, HandleImageList);
+    server.on("/api/image", HTTP_GET, HandleImageGet);
+    server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+    TouchWebSession();
+    request->send(200, "application/json", "{" + DisplayStatusJson() + "}"); });
+    server.on("/api/upload", HTTP_POST, HandleUploadEnd, nullptr, HandleUploadBody);
+    server.on("/api/show", HTTP_POST, HandleImageShow);
+    server.on("/api/delete", HTTP_POST, HandleImageDelete);
+    server.on("/api/done", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+    web_done = true;
+    SendOk(request); });
+    server.on("/libheif.js", HTTP_GET, [](AsyncWebServerRequest *request)
+              { SendDecoderFile(request, "/libheif.js", "application/javascript"); });
+    server.on("/libheif.wasm", HTTP_GET, [](AsyncWebServerRequest *request)
+              { SendDecoderFile(request, "/libheif.wasm", "application/wasm"); });
 
     // ##################### LOGOUT HANDLER ############################
     server.on("/logout", HTTP_GET, [](AsyncWebServerRequest *request)
@@ -1047,8 +1330,7 @@ void SetupFileServer()
     server.on("/dir", HTTP_GET, [](AsyncWebServerRequest *request)
               {
     Serial.println("File Directory...");
-    Dir(request); // Build webpage ready for display
-    request->send(200, "text/html", webpage); });
+    Dir(request); }); // Builds the webpage and sends it
 
     // ##################### DELETE HANDLER ############################
     server.on("/delete", HTTP_GET, [](AsyncWebServerRequest *request)
@@ -1092,49 +1374,74 @@ float GetVoltage()
     return voltage;
 }
 
+// Leaves web mode. Restarting is the simplest way to shut WiFi and the server down cleanly.
+void RestartIntoSlideshow()
+{
+    resume_image_number = current_image_number;
+    resume_magic = kResumeMagic;
+    ESP.restart();
+}
+
+// Draws the photo that the web page asked for
+void ShowRequestedImage()
+{
+    GetFileNamesSD();
+    int found = -1;
+    for (int i = 0; i < image_count; i++)
+    {
+        if (image_file_names[i] == display_name)
+            found = i;
+    }
+    if (found >= 0)
+    {
+        current_image_number = found;
+        DisplayImage();
+    }
+    else
+    {
+        display_name[0] = 0;
+    }
+    web_last_request = millis();
+    display_busy = false;
+}
+
+// Joins WiFi and serves the photo page until it is finished with or left idle. Does not return.
+void RunWebMode()
+{
+    if (!ConnectWifi())
+        RestartIntoSlideshow();
+
+    SetupOTA();
+    SetupFileServer();
+
+    ShowText(String("Add photos\n\n") +
+             "On a phone or computer on the same WiFi, open\n\n" +
+             "     http://" + kHostname + ".local\n" +
+             "  or http://" + WiFi.localIP().toString() + "\n\n" +
+             "WiFi:     " + WiFi.SSID() + "\n" +
+             "Battery:  " + String(GetVoltage(), 2) + "V\n");
+
+    unsigned long started = millis();
+    while (!web_done)
+    {
+        ArduinoOTA.handle();
+        if (display_busy)
+            ShowRequestedImage();
+
+        // Read the shared time before millis(), or a request in between would make the age negative
+        unsigned long last_activity = web_used ? web_last_request : started;
+        if (millis() - last_activity > (web_used ? kWebIdleMs : kWebWaitMs))
+            break;
+        delay(5);
+    }
+    delay(1000); // let the last reply go out
+    RestartIntoSlideshow();
+}
+
 void WaitForWifiButton()
 {
     if (digitalRead(BUTTON_2) == 0)
-    {
-        float voltage = GetVoltage();
-        String display_string;
-        int display_string_length;
-
-        String voltage_string = "Voltage:     " + String(voltage, 2) + "V\n";
-        String wifi_string = "Wifi Status: Connecting\n";
-
-        display_string = voltage_string + wifi_string;
-        display_string_length = display_string.length();
-        Serial.print(display_string);
-        char charArray1[display_string_length + 1]; // +1 for the null terminator
-
-        display_string.toCharArray(charArray1, display_string_length + 1);
-
-        PrintText(charArray1, 1, 1);
-
-        SetupOTA();
-
-        SetupFileServer();
-        wifi_string =           "Wifi Status: Connected\n";
-        String ssid_string =    "SSID:        " + wifiManager.getWiFiSSID() + "\n";
-        String ip_string   =    "IP  :        " + WiFi.localIP().toString() + "\n";
-
-        display_string = voltage_string + wifi_string + ssid_string + ip_string;
-        display_string_length = display_string.length();
-        char charArray2[display_string_length + 1]; // +1 for the null terminator
-
-        display_string.toCharArray(charArray2, display_string_length + 1);
-
-        PrintText(charArray2, 1, 1);
-
-        unsigned long ota_start_time = millis();
-        unsigned long last_print_time = 0;
-        while ((millis() - ota_start_time < 30000) || (stay_awake))
-        {
-            ArduinoOTA.handle();
-        }
-        ESP.restart();
-    }
+        RunWebMode();
 }
 
 void setup()
@@ -1157,6 +1464,14 @@ void setup()
 
     LoadFonts();
 
+    esp_reset_reason_t reset_reason = esp_reset_reason();
+    if (reset_reason == ESP_RST_SW && resume_magic == kResumeMagic)
+        current_image_number = resume_image_number;
+    resume_magic = 0;
+
+    // Power-up or the reset button starts web mode; waking from deep sleep only changes the picture
+    if (reset_reason == ESP_RST_POWERON)
+        RunWebMode();
     WaitForWifiButton();
 
     GetFileNamesSD();
@@ -1164,18 +1479,18 @@ void setup()
     switch (esp_sleep_get_wakeup_cause())
     {
     case ESP_SLEEP_WAKEUP_EXT0:
-        current_image_number++;
+        StepImage(1);
         break;
     case ESP_SLEEP_WAKEUP_EXT1:
-        current_image_number = (current_image_number == 0 ? image_count - 1 : current_image_number - 1);
+        StepImage(-1);
         break;
     case ESP_SLEEP_WAKEUP_TIMER:
-        current_image_number++;
+        StepImage(1);
         break;
     default:
+        StepImage(0);
         break;
     }
-    current_image_number = current_image_number % image_count;
 
     DisplayImage();
 
@@ -1212,15 +1527,13 @@ void setup()
         WaitForWifiButton();
         if (digitalRead(BUTTON_3) == 0)
         {
-            current_image_number++;
-            current_image_number = current_image_number % image_count;
+            StepImage(1);
             DisplayImage();
             previous_millis = current_millis;
         }
         if (digitalRead(BUTTON_1) == 0)
         {
-            current_image_number = (current_image_number == 0 ? image_count - 1 : current_image_number - 1);
-            current_image_number = current_image_number % image_count;
+            StepImage(-1);
             DisplayImage();
             previous_millis = current_millis;
         }
@@ -1229,8 +1542,7 @@ void setup()
         Serial.printf("Staying Awake; Current Voltage = %.2f\n", GetVoltage());
         if (current_millis - previous_millis > 3600 * 1000)
         {
-            current_image_number++;
-            current_image_number = current_image_number % image_count;
+            StepImage(1);
             DisplayImage();
             previous_millis = current_millis;
         }

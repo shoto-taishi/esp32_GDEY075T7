@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E-paper photos</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg:#f4f4f1; --card:#fff; --ink:#1d1d1b; --dim:#66665f; --line:#d5d5ce; --go:#1f5f4a; --go-ink:#fff; --bad:#b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#171716; --card:#222220; --ink:#ecece6; --dim:#a3a39a; --line:#3b3b37; --go:#8fd0b6; --go-ink:#10231c; --bad:#ff9a90; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,sans-serif; }
+main { max-width:960px; margin:0 auto; padding:20px 16px 48px; }
+h1 { font-size:1.4rem; margin:0 0 16px; }
+h2 { font-size:1.05rem; margin:32px 0 12px; }
+#drop { display:block; padding:44px 16px; text-align:center; border:2px dashed var(--dim); border-radius:12px; background:var(--card); cursor:pointer; }
+#drop strong { display:block; font-size:1.15rem; }
+#drop span, .dim { color:var(--dim); }
+#drop.over { border-color:var(--go); border-style:solid; }
+#files { position:absolute; opacity:0; width:1px; height:1px; }
+#files:focus-visible + #drop { outline:3px solid var(--go); outline-offset:2px; }
+.options { display:flex; flex-wrap:wrap; gap:12px 20px; margin:14px 0 0; }
+.options label { font-size:.9rem; color:var(--dim); }
+select, button { font:inherit; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 12px; min-height:40px; }
+select { display:block; margin-top:4px; }
+button { cursor:pointer; }
+button:disabled { opacity:.5; cursor:default; }
+button.go { background:var(--go); color:var(--go-ink); border-color:var(--go); }
+button.sure { color:var(--bad); border-color:var(--bad); }
+#queue { list-style:none; margin:16px 0 0; padding:0; }
+#queue li { display:flex; justify-content:space-between; gap:16px; padding:8px 0; border-bottom:1px solid var(--line); }
+#queue li span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:30%; }
+#queue li span:last-child { text-align:right; }
+.bad { color:var(--bad); }
+#status { min-height:1.5em; margin:14px 0 0; }
+#grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:16px; }
+.photo { background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+.photo.current { border-color:var(--go); box-shadow:0 0 0 1px var(--go); }
+.photo canvas { display:block; width:100%; aspect-ratio:5/3; background:var(--line); }
+.photo p { margin:8px 10px; font-size:.85rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.photo div { display:flex; gap:8px; padding:0 10px 10px; }
+.photo div button { flex:1; padding:6px; }
+footer { display:flex; flex-wrap:wrap; align-items:center; gap:16px; margin-top:36px; }
+a { color:inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>E-paper photos</h1>
+
+  <input id="files" type="file" multiple accept="image/*,.heic,.heif">
+  <label id="drop" for="files"><strong>Drop photos here</strong><span>or tap to choose. JPEG, HEIC, PNG, WebP.</span></label>
+
+  <div class="options">
+    <label>Size<select id="fit"><option value="fit">Whole photo</option><option value="fill">Fill screen (crops)</option></select></label>
+    <label>Shading<select id="shade"><option value="flat">Flat greys</option><option value="dither">Dithered</option></select></label>
+    <label>Rotate<select id="turn"><option value="0">None</option><option value="90">90° right</option><option value="270">90° left</option><option value="180">Upside down</option></select></label>
+  </div>
+
+  <ul id="queue"></ul>
+  <p id="status" role="status"></p>
+
+  <h2>In the slideshow <span id="count" class="dim"></span></h2>
+  <div id="grid"></div>
+
+  <footer>
+    <button id="done">Finish and start slideshow</button>
+    <a href="/dir">File manager</a>
+  </footer>
+</main>
+
+<script>
+'use strict';
+const W = 800, H = 480, PLANE = W * H / 8;
+// Same cut-offs and preview greys as src/convert_image.py.
+const THRESHOLDS = [40, 90, 150];
+const GREYS = [0, 80, 220, 255];
+
+const $ = id => document.getElementById(id);
+let photos = [], maxPhotos = 200, current = '';
+const localBits = new Map();   // photos converted in this tab, so they need no re-download
+
+// ---------- conversion ----------
+
+function canvasOf(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  return [c, g];
+}
+
+function loadScript(src) {
+  return new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = ok;
+    s.onerror = () => { s.remove(); fail(new Error('load failed')); };
+    document.head.append(s);
+  });
+}
+
+let heifReady;
+function heifDecoder() {
+  heifReady ||= (async () => {
+    await loadScript('/libheif.js');
+    const r = await fetch('/libheif.wasm');
+    if (!r.ok) throw new Error('load failed');
+    return libheif({ wasmBinary: await r.arrayBuffer() });   // starts up synchronously
+  })().catch(e => {
+    heifReady = null;
+    throw new Error(e.message === 'load failed'
+      ? 'HEIC decoder did not load. If it was never installed, run "pio run -t uploadfs".'
+      : 'HEIC decoder failed to start: ' + e.message);
+  });
+  return heifReady;
+}
+
+async function isHeif(file) {
+  const b = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const s = String.fromCharCode(...b);
+  return s.slice(4, 8) === 'ftyp' && /^(hei|hev|mif1|msf1)/.test(s.slice(8));
+}
+
+async function decodeHeif(file, note) {
+  note('Loading HEIC decoder…');
+  const lib = await heifDecoder();
+  note('Converting…');
+  await new Promise(r => setTimeout(r, 30));   // let the text paint before the decoder blocks
+  const images = new lib.HeifDecoder().decode(new Uint8Array(await file.arrayBuffer()));
+  if (!images.length) throw new Error('This HEIC file could not be read.');
+  try {
+    const image = images.find(i => i.is_primary && i.is_primary()) || images[0];
+    const w = image.get_width(), h = image.get_height();
+    const [c, g] = canvasOf(w, h);
+    const data = g.createImageData(w, h);
+    await new Promise((ok, fail) => image.display(data, d => d ? ok() : fail(new Error('This HEIC file could not be read.'))));
+    g.putImageData(data, 0, 0);
+    return { source: c, w, h };
+  } finally {
+    images.forEach(i => i.free && i.free());
+  }
+}
+
+async function decode(file, note) {
+  // The browser goes first: it handles EXIF rotation, and Safari reads HEIC itself.
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return { source: img, w: img.naturalWidth, h: img.naturalHeight };
+  } catch {
+    if (await isHeif(file)) return await decodeHeif(file, note);
+    throw new Error('Not an image this browser can open.');
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+}
+
+// Scale onto an 800x480 canvas and return one luminance byte per pixel.
+function toGrey({ source, w, h }, { fit, turn }) {
+  const sideways = turn % 180 !== 0;
+  const rw = sideways ? h : w, rh = sideways ? w : h;
+  const scale = (fit === 'fill' ? Math.max : Math.min)(W / rw, H / rh);
+
+  // Halve in steps first; one big reduction skips pixels and looks jagged.
+  while (scale * rw < (sideways ? h : w) / 2) {
+    const [c, g] = canvasOf(Math.max(1, w >> 1), Math.max(1, h >> 1));
+    g.drawImage(source, 0, 0, c.width, c.height);
+    source = c; w = c.width; h = c.height;
+  }
+
+  const [, g] = canvasOf(W, H);
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, W, H);
+  const outW = Math.max(1, Math.round(rw * scale)), outH = Math.max(1, Math.round(rh * scale));
+  const x = Math.floor((W - outW) / 2), y = Math.floor((H - outH) / 2);
+  g.fillStyle = '#fff';                        // behind transparent PNGs
+  g.fillRect(x, y, outW, outH);
+  g.translate(x + outW / 2, y + outH / 2);
+  g.rotate(turn * Math.PI / 180);
+  const dw = sideways ? outH : outW, dh = sideways ? outW : outH;
+  g.drawImage(source, -dw / 2, -dh / 2, dw, dh);
+
+  const px = g.getImageData(0, 0, W, H).data;
+  const grey = new Float32Array(W * H);
+  for (let i = 0; i < grey.length; i++)
+    grey[i] = px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114;
+  return grey;
+}
+
+function toLevels(grey, shade) {
+  const levels = new Uint8Array(W * H);
+  if (shade !== 'dither') {
+    for (let i = 0; i < levels.length; i++) {
+      const v = Math.round(grey[i]);
+      levels[i] = v < THRESHOLDS[0] ? 0 : v < THRESHOLDS[1] ? 1 : v < THRESHOLDS[2] ? 2 : 3;
+    }
+    return levels;
+  }
+  for (let y = 0, i = 0; y < H; y++) {         // Floyd-Steinberg
+    for (let x = 0; x < W; x++, i++) {
+      const v = grey[i];
+      let best = 0;
+      for (let l = 1; l < 4; l++) if (Math.abs(v - GREYS[l]) < Math.abs(v - GREYS[best])) best = l;
+      levels[i] = best;
+      const err = v - GREYS[best];
+      if (x + 1 < W) grey[i + 1] += err * 7 / 16;
+      if (y + 1 < H) {
+        if (x > 0) grey[i + W - 1] += err * 3 / 16;
+        grey[i + W] += err * 5 / 16;
+        if (x + 1 < W) grey[i + W + 1] += err / 16;
+      }
+    }
+  }
+  return levels;
+}
+
+// Two 1-bit planes, rotated 180 degrees to suit how the panel is mounted.
+function pack(levels) {
+  const out = new Uint8Array(PLANE * 2);
+  for (let i = 0, j = W * H - 1; j >= 0; i++, j--) {
+    const bit = 0x80 >> (j & 7), at = j >> 3;
+    if (levels[i] & 2) out[at] |= bit;
+    if (levels[i] & 1) out[PLANE + at] |= bit;
+  }
+  return out;
+}
+
+function paint(canvas, bits) {
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext('2d'), img = g.createImageData(W, H);
+  for (let i = 0, j = W * H - 1; j >= 0; i++, j--) {
+    const bit = 0x80 >> (j & 7), at = j >> 3;
+    const v = GREYS[(bits[at] & bit ? 2 : 0) + (bits[PLANE + at] & bit ? 1 : 0)];
+    img.data.set([v, v, v, 255], i * 4);
+  }
+  g.putImageData(img, 0, 0);
+}
+
+// ---------- talking to the display ----------
+
+async function api(path, options = {}) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 30000);
+  try {
+    const r = await fetch(path, { cache: 'no-store', ...options, signal: stop.signal });
+    if (!r.ok) throw new Error(await r.text() || 'Error ' + r.status);
+    return path.startsWith('/api/image?') ? new Uint8Array(await r.arrayBuffer()) : await r.json();
+  } catch (e) {
+    if (e instanceof TypeError || e.name === 'AbortError')
+      throw new Error('No answer from the display. It may have gone to sleep: press its reset button.');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const post = (path, name, body) => api(path + '?name=' + encodeURIComponent(name),
+  { method: 'POST', body, headers: body ? { 'Content-Type': 'application/octet-stream' } : {} });
+
+function say(text, bad) {
+  $('status').textContent = text;
+  $('status').className = bad ? 'bad' : '';
+}
+
+async function refresh() {
+  const s = await api('/api/images');
+  photos = s.images.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  maxPhotos = s.max;
+  current = s.current;
+  drawGrid();
+  return s;
+}
+
+async function show(name) {
+  await post('/api/show', name);
+  say('Updating the display…');
+  let s;
+  do {
+    await new Promise(r => setTimeout(r, 1500));
+    s = await api('/api/status');
+  } while (s.busy);
+  current = s.current;
+  markCurrent();
+  if (current !== name) throw new Error('The display could not show ' + name + '.');
+  say('Now on the display: ' + name);
+}
+
+// ---------- photo grid ----------
+
+// One thumbnail at a time, and only those scrolled into view: each is a 96 KB read.
+let thumbs = Promise.resolve();
+const seen = new IntersectionObserver(entries => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    seen.unobserve(e.target);
+    const canvas = e.target;
+    thumbs = thumbs.then(async () => {
+      if (!canvas.isConnected) return;
+      const name = canvas.dataset.name;
+      const bits = localBits.get(name) || await api('/api/image?name=' + encodeURIComponent(name));
+      localBits.set(name, bits);
+      paint(canvas, bits);
+    }).catch(() => {});
+  }
+}, { rootMargin: '200px' });
+
+function drawGrid() {
+  $('count').textContent = `${photos.length} of ${maxPhotos}`;
+  const old = new Map([...$('grid').children].map(c => [c.dataset.name, c]));
+  $('grid').replaceChildren(...photos.map(name => old.get(name) || card(name)));
+  if (!photos.length) $('grid').textContent = 'No photos yet.';
+  markCurrent();
+}
+
+function markCurrent() {
+  for (const c of $('grid').children) c.classList.toggle('current', c.dataset.name === current);
+}
+
+function button(text, onclick) {
+  const b = document.createElement('button');
+  b.textContent = text; b.onclick = onclick;
+  return b;
+}
+
+function card(name) {
+  const box = document.createElement('div'), canvas = document.createElement('canvas');
+  const label = document.createElement('p'), row = document.createElement('div');
+  box.className = 'photo';
+  box.dataset.name = canvas.dataset.name = name;
+  label.textContent = label.title = name.replace(/\.bin$/i, '');
+
+  const showBtn = button('Show now', () => act(() => show(name)));
+  const delBtn = button('Delete', () => {
+    if (!delBtn.classList.contains('sure')) {
+      delBtn.classList.add('sure'); delBtn.textContent = 'Really delete?';
+      setTimeout(() => { delBtn.classList.remove('sure'); delBtn.textContent = 'Delete'; }, 4000);
+      return;
+    }
+    act(async () => {
+      await post('/api/delete', name);
+      localBits.delete(name);
+      await refresh();
+      say('Deleted ' + name);
+    });
+  });
+  row.append(showBtn, delBtn);
+  box.append(canvas, label, row);
+  seen.observe(canvas);
+  return box;
+}
+
+// ---------- queue ----------
+
+const queue = [];
+let working = false;
+
+function setBusy(on) {
+  working = on;
+  for (const b of document.querySelectorAll('#grid button, #done')) b.disabled = on;
+}
+
+async function act(job) {
+  if (working) return;
+  setBusy(true);
+  try { await job(); } catch (e) { say(e.message, true); }
+  setBusy(false);
+  if (queue.length) run();
+}
+
+function freeName(fileName) {
+  const base = fileName.replace(/\.[^.]*$/, '').normalize('NFKD').replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '').slice(0, 40) || 'photo';
+  const taken = new Set(photos.map(p => p.toLowerCase()));   // FAT ignores case
+  let name = base + '.bin';
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}-${n}.bin`;
+  return name;
+}
+
+function add(files) {
+  const settings = { fit: $('fit').value, shade: $('shade').value, turn: +$('turn').value };
+  if (!working && !queue.length) $('queue').replaceChildren();
+  for (const file of files) {
+    const li = document.createElement('li'), a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = file.name; b.textContent = 'Waiting';
+    li.append(a, b);
+    $('queue').append(li);
+    queue.push({ file, settings, note: (t, bad) => { b.textContent = t; b.className = bad ? 'bad' : ''; } });
+  }
+  if (!working) run();
+}
+
+function run() {
+  return act(async () => {
+    let first = '';
+    say('');
+    await refresh();
+    while (queue.length) {
+      const { file, settings, note } = queue.shift();
+      try {
+        note('Converting…');
+        const picture = await decode(file, note);
+        const bits = pack(toLevels(toGrey(picture, settings), settings.shade));
+        const name = freeName(file.name);
+        note('Uploading…');
+        await post('/api/upload', name, bits);
+        localBits.set(name, bits);
+        photos.push(name);
+        photos.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+        first ||= name;
+        note('Added');
+        drawGrid();
+        setBusy(true);
+      } catch (e) {
+        note(e.message, true);
+      }
+    }
+    if (first) await show(first);
+  });
+}
+
+$('files').onchange = e => { add([...e.target.files]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('drop').classList.remove('over'); });
+addEventListener('drop', e => {
+  e.preventDefault();
+  $('drop').classList.remove('over');
+  if (e.dataTransfer.files.length) add([...e.dataTransfer.files]);
+});
+
+for (const id of ['fit', 'shade', 'turn']) {
+  const saved = localStorage.getItem(id);
+  if (saved) $(id).value = saved;
+  $(id).onchange = () => localStorage.setItem(id, $(id).value);
+}
+
+$('done').onclick = () => act(async () => {
+  await api('/api/done', { method: 'POST' });
+  say('Slideshow started. To add more photos later, press reset on the display.');
+});
+
+act(refresh);
+</script>
+</body>
+</html>
